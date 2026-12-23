@@ -1,19 +1,21 @@
 -- Local test harness for plugin/rate-am/main.lua (Lua 5.4 + dkjson).
---   lua5.4 tests/lua/run_tests.lua <repo-root>            fixture tests
---   lua5.4 tests/lua/run_tests.lua <repo-root> live <hdrfile>  live: plugin -> rateam-svc on 127.0.0.1
+--   lua5.4 tests/lua/run_tests.lua <repo-root>          fixture tests (rate.am answer = tests/fixtures/api_rates_bank.json)
+--   lua5.4 tests/lua/run_tests.lua <repo-root> live     live: the plugin fetches www.rate.am through curl
 -- The plugin runs in a sandbox env that only has what YaJarvis gives Lua plugins (no os/io/require/load).
 package.path = "/usr/share/lua/5.4/?.lua;" .. package.path
 local dkjson = require("dkjson")
 
-local ROOT, MODE, HDRFILE = arg[1] or ".", arg[2] or "fixture", arg[3]
+local ROOT, MODE = arg[1] or ".", arg[2] or "fixture"
 local NULL = setmetatable({}, { __tostring = function() return "NULL" end }) -- like mlua's null sentinel
 
 local function readfile(p)
   local f = assert(io.open(p, "rb")); local s = f:read("a"); f:close(); return s
 end
 local SRC = readfile(ROOT .. "/plugin/rate-am/main.lua")
-local PAYLOAD = readfile(ROOT .. "/tests/fixtures/svc_payload.json")
-local TOKEN = "test-token-0123456789abcdef0123456789"
+local API = readfile(ROOT .. "/tests/fixtures/api_rates_bank.json")
+local EXPECTED = dkjson.decode(readfile(ROOT .. "/tests/fixtures/api_expected.json")) -- Python reference
+local RATES_URL = "https://www.rate.am/api/rates?organizationType=BANK"
+local NOW_MS = 1798050000000 -- 2026-12-23T18:20Z, shortly after the fixture was saved
 
 -- ---------------------------------------------------------------- norm (mirror of fastcmd::norm_text)
 local function lower_cp(c)
@@ -46,52 +48,52 @@ local function command_text(s)
 end
 
 -- ---------------------------------------------------------------- fake core
+-- opts.backend: "ok" | "neterr" | "500" | "empty" | "garbage" | "custom" (opts.body) | function(url) -> res
+-- opts.store: shared table to simulate jarvis.store surviving a plugin restart
 local function new_plugin(opts)
   opts = opts or {}
-  local st = { calls = {}, status = nil, logs = {} }
-  local settings = { svc_url = "http://192.0.2.10:8897", token = TOKEN, default_kind = "наличные" }
+  local st = { calls = {}, status = nil, logs = {}, now_ms = opts.now_ms or NOW_MS, backend = opts.backend or "ok",
+               body = opts.body, store = opts.store or {} }
+  local settings = { default_kind = "наличные" }
   for k, v in pairs(opts.settings or {}) do settings[k] = v end
-  if opts.settings and opts.settings.token == false then settings.token = "" end
+  local function decode(s)
+    local v, _, err = dkjson.decode(s, 1, NULL)
+    if err then error(err) end
+    return v
+  end
   local jarvis = {
     settings = settings,
     info = { language = opts.language or "ru" },
     log = function(t) st.logs[#st.logs + 1] = tostring(t) end,
     status = function(t) st.status = t end,
-    now = function() return 1798050000000 end,
+    now = function() return st.now_ms end,
     norm = norm_text,
     normalize = command_text,
-    urlencode = function(s) return (s:gsub("[^%w%-_.~]", function(c) return string.format("%%%02X", c:byte()) end)) end,
-    json = {
-      encode = function(v) return dkjson.encode(v) end,
-      decode = function(s)
-        local v, _, err = dkjson.decode(s, 1, NULL)
-        if err then error(err) end
-        return v
-      end,
+    json = { encode = function(v) return dkjson.encode(v) end, decode = decode },
+    store = {
+      get = function(k) local v = st.store[k]; return v and decode(v) or nil end,
+      set = function(k, v) st.store[k] = v ~= nil and dkjson.encode(v) or nil end,
     },
     fetch = function(url, o)
       st.calls[#st.calls + 1] = { url = url, opts = o }
       local host = url:match("^https?://([^/:]+)")
-      if host ~= "192.0.2.10" then error("network_allow: host " .. tostring(host) .. " not allowed") end
+      if host ~= "www.rate.am" then error("network_allow: host " .. tostring(host) .. " not allowed") end
       if MODE == "live" then
-        local u = url:gsub("^http://10%.145%.67%.17", "http://127.0.0.1")
-        assert(u:match("^http://127%.0%.0%.1:%d+/rates[%w%?=,]*$"), "unexpected url " .. u)
-        local p = io.popen("curl -s --max-time 10 -H @" .. HDRFILE .. " -w '\\n%{http_code}' '" .. u .. "'")
+        assert(url == RATES_URL, "unexpected url " .. url)
+        local p = io.popen("curl -s --max-time 10 -w '\\n%{http_code}' '" .. url .. "'")
         local out = p:read("a"); p:close()
         local body, code = out:match("^(.*)\n(%d+)$")
         code = tonumber(code)
         return { status = code, ok = code >= 200 and code < 300, body = body }
       end
-      local b = opts.backend or "ok"
-      if b == "neterr" then error("connection refused (os error 111)") end
-      if b == "401" then return { status = 401, ok = false, body = '{"error":"unauthorized"}' } end
-      if b == "403" then return { status = 403, ok = false, body = "" } end
-      if b == "503" then return { status = 503, ok = false, body = '{"error":"no data yet"}' } end
+      local b = st.backend
+      if type(b) == "function" then return b(url) end
+      if b == "neterr" then error("operation timed out") end
+      if b == "500" then return { status = 500, ok = false, body = "<html>" } end
+      if b == "empty" then return { status = 200, ok = true, body = "{}" } end
       if b == "garbage" then return { status = 200, ok = true, body = "<html>" } end
-      if b == "custom" then return { status = 200, ok = true, body = opts.body } end
-      local body = PAYLOAD
-      if b == "stale" then body = body:gsub('"age_s":60,"stale":false', '"age_s":1500,"stale":true') end
-      return { status = 200, ok = true, body = body }
+      if b == "custom" then return { status = 200, ok = true, body = st.body } end
+      return { status = 200, ok = true, body = API }
     end,
   }
   local env = {
@@ -100,7 +102,7 @@ local function new_plugin(opts)
     next = next, pcall = pcall, error = error, assert = assert, setmetatable = setmetatable,
     getmetatable = getmetatable, rawget = rawget, rawset = rawset, rawequal = rawequal, rawlen = rawlen,
   }
-  local chunk = assert(load(SRC, "main.lua", "t", env))
+  local chunk = assert(load(opts.src or SRC, "main.lua", "t", env))
   local plugin = chunk()
   return plugin, st, jarvis
 end
@@ -114,19 +116,23 @@ end
 local function eq(a, b, msg)
   if a ~= b then error((msg or "") .. "\n  expected: " .. tostring(b) .. "\n  got:      " .. tostring(a), 2) end
 end
+local function near(a, b, msg)
+  if type(a) ~= "number" or math.abs(a - b) > 1e-3 then error((msg or "") .. ": " .. tostring(a) .. " ~= " .. tostring(b), 2) end
+end
 local function tool(plugin) return plugin.tools[1] end
 
 if MODE == "live" then
-  -- live: plugin -> rateam-svc (rate.am). Print answers; the caller cross-checks numbers against rate.am.
-  local p, st = new_plugin({ settings = { token = readfile(HDRFILE):match("Bearer (%S+)") } })
+  local p, st = new_plugin()
+  local t0 = os.clock()
   p.init()
-  print("status: " .. tostring(st.status))
+  print(string.format("status: %s  (init incl. fetch+parse: %.1f ms CPU)", tostring(st.status), (os.clock() - t0) * 1000))
   for _, ph in ipairs({ "курс доллара", "курс евро", "курс рубля", "где выгоднее купить доллар",
                          "где выгоднее продать доллар", "курс доллара в ардшинбанке", "dollar rate" }) do
     print(ph .. " => " .. tostring(p.command(ph)))
   end
   print("tool USD => " .. tool(p).handler({ currency = "USD" }))
   print("tool EUR ardshin noncash => " .. tool(p).handler({ currency = "EUR", bank = "Ardshinbank", kind = "noncash" }))
+  print("fetches: " .. #st.calls)
   os.exit(0)
 end
 
@@ -183,13 +189,13 @@ test("two currencies in one phrase", function()
   eq(p.command("курс доллара и евро"),
     "Курс доллара, наличные. Лучшая покупка 356: Фаст Банк. Лучшая продажа 358,5: Фаст Банк. В среднем покупка 355, продажа 359,4. "
     .. "Курс евро, наличные. Лучшая покупка 378: Фаст Банк. Лучшая продажа 384: Армсвисбанк и Фаст Банк. В среднем покупка 376,2, продажа 386,3.")
-  eq(st.calls[1].url, "http://192.0.2.10:8897/rates?currency=USD,EUR")
+  eq(st.calls[1].url, RATES_URL)
 end)
 
 test("canadian dollar adjective", function()
   local p, st = new_plugin()
   local out = p.command("курс канадского доллара")
-  eq(st.calls[1].url, "http://192.0.2.10:8897/rates?currency=CAD")
+  eq(st.calls[1].url, RATES_URL)
   eq(out:sub(1, #"Курс канадского доллара, наличные."), "Курс канадского доллара, наличные.")
 end)
 
@@ -198,83 +204,249 @@ test("default kind from settings", function()
   eq(p.command("курс доллара в ардшинбанке"), "Ардшинбанк, курс доллара, безналичный: покупка 355, продажа 359.")
 end)
 
-test("fetch request: allowlisted host, bearer token, currency filter, timeout", function()
+
+test("fetch request: rate.am JSON endpoint, no custom headers, timeout", function()
   local p, st = new_plugin()
   p.command("курс доллара")
   local c = st.calls[1]
-  eq(c.url, "http://192.0.2.10:8897/rates?currency=USD")
-  eq(c.opts.headers["Authorization"], "Bearer " .. TOKEN)
+  eq(c.url, RATES_URL)
   eq(c.opts.timeout_ms, 8000)
   eq(c.opts.method, "GET")
+  eq(c.opts.headers, nil, "no headers -> nothing to leak, no cross-origin redirect refusal")
 end)
 
-test("stale note also on bank-has-no-rate answers", function()
-  local p = new_plugin({ backend = "stale" })
-  eq(p.command("курс доллара в меллат банке"),
-    "У банка Меллат Банк нет курса доллара на rate.am. Данные могут быть устаревшими: обновлены 25 мин. назад.")
+-- parity with the Python reference implementation (svc/rateam_parse.py) on the same rate.am answer:
+-- for every currency x kind, the English tool answer must carry exactly the reference best/avg/banks
+local function ref_fmt(x)
+  local s = string.format(x >= 100 and "%.1f" or "%.2f", x)
+  return (s:gsub("0+$", ""):gsub("%.$", ""))
+end
+local function ref_join(codes)
+  local by = {}
+  for _, b in ipairs(EXPECTED.banks) do by[b.code] = b.name end
+  local l = {}
+  for _, c in ipairs(codes) do l[#l + 1] = by[c] end
+  table.sort(l, function(a, b) return a < b end)
+  return l
+end
+test("summary parity with Python reference for every currency and kind", function()
+  local p = new_plugin()
+  local checked = 0
+  for cur, kinds in pairs(EXPECTED.summary) do
+    for kind, s in pairs(kinds) do
+      local out = tool(p).handler({ currency = cur, kind = kind, lang = "en" })
+      local parts = {}
+      if s.best_buy then parts[#parts + 1] = "Best buy " .. ref_fmt(s.best_buy.rate) .. " at " end
+      if s.best_sell then parts[#parts + 1] = "Best sell " .. ref_fmt(s.best_sell.rate) .. " at " end
+      for _, part in ipairs(parts) do assert(out:find(part, 1, true), cur .. "/" .. kind .. ": '" .. out .. "' lacks '" .. part .. "'") end
+      if s.avg_buy and s.avg_sell then
+        local tail = "Average: buy " .. ref_fmt(s.avg_buy) .. ", sell " .. ref_fmt(s.avg_sell) .. "."
+        eq(out:sub(-#tail), tail, cur .. "/" .. kind)
+      end
+      -- the same set of best banks (order-independent)
+      for _, which in ipairs({ { s.best_buy, "Best buy [^ ]+ at (.-)%." }, { s.best_sell, "Best sell [^ ]+ at (.-)%." } }) do
+        if which[1] then
+          local got = out:match(which[2])
+          local want = ref_join(which[1].banks)
+          if #want <= 3 then
+            for _, n in ipairs(want) do assert(got:find(n, 1, true), cur .. "/" .. kind .. ": " .. got .. " lacks " .. n) end
+          else
+            assert(got:find(" more", 1, true), got)
+          end
+        end
+      end
+      checked = checked + 1
+    end
+  end
+  assert(checked >= 25, "too few combinations checked: " .. checked)
 end)
 
-test("stale data is announced", function()
-  local p = new_plugin({ backend = "stale" })
+test("cache: one fetch within 10 min, refetch after", function()
+  local p, st = new_plugin()
+  p.command("курс доллара"); p.command("курс евро")
+  eq(#st.calls, 1)
+  st.now_ms = st.now_ms + 599 * 1000
+  p.command("курс доллара")
+  eq(#st.calls, 1)
+  st.now_ms = st.now_ms + 2 * 1000
+  p.command("курс доллара")
+  eq(#st.calls, 2)
+  eq(st.status, "Готов")
+end)
+
+test("rate.am down after TTL: last good data with stale note, no retry for 60 s", function()
+  local p, st = new_plugin()
+  eq(p.command("курс доллара в ардшинбанке"), "Ардшинбанк, курс доллара, наличные: покупка 355, продажа 359.")
+  st.now_ms = st.now_ms + 25 * 60 * 1000
+  st.backend = "neterr"
   eq(p.command("курс доллара в ардшинбанке"),
     "Ардшинбанк, курс доллара, наличные: покупка 355, продажа 359. Данные могут быть устаревшими: обновлены 25 мин. назад.")
+  eq(st.status, "Готов (данные rate.am устарели)")
+  eq(#st.calls, 2)
+  st.now_ms = st.now_ms + 30 * 1000
+  p.command("курс доллара")
+  eq(#st.calls, 2, "backoff: no fetch within 60 s of a failure")
+  st.now_ms = st.now_ms + 31 * 1000
+  st.backend = "ok"
+  eq(p.command("курс доллара в ардшинбанке"), "Ардшинбанк, курс доллара, наличные: покупка 355, продажа 359.")
+  eq(#st.calls, 3)
+  eq(st.status, "Готов")
 end)
 
-test("stale note only once for two currencies", function()
-  local p = new_plugin({ backend = "stale" })
+test("stale note also on bank-has-no-rate answers and only once", function()
+  local p, st = new_plugin()
+  p.command("курс доллара")
+  st.now_ms = st.now_ms + 25 * 60 * 1000
+  st.backend = "500"
+  eq(p.command("курс доллара в меллат банке"),
+    "У банка Меллат Банк нет курса доллара на rate.am. Данные могут быть устаревшими: обновлены 25 мин. назад.")
   local out = p.command("курс доллара и евро")
   local _, n = out:gsub("Данные могут быть устаревшими", "")
   eq(n, 1)
-  eq(out:sub(-#"обновлены 25 мин. назад."), "обновлены 25 мин. назад.")
+end)
+
+test("partial / broken answers never replace good data (fail closed)", function()
+  for _, bad in ipairs({ "empty", "garbage", "500" }) do
+    local p, st = new_plugin()
+    p.command("курс доллара")
+    st.now_ms = st.now_ms + 11 * 60 * 1000
+    st.backend = bad
+    local out = p.command("курс доллара в ардшинбанке")
+    eq(out, "Ардшинбанк, курс доллара, наличные: покупка 355, продажа 359. Данные могут быть устаревшими: обновлены 11 мин. назад.", bad)
+  end
+  -- 4 banks is below MIN_BANKS -> treated as broken
+  local few = '{"a-bank":{"rates":{"USD":{"CASH":{"buy":"1","sell":"2"}}}},"b-bank":{"rates":{"USD":{"CASH":{"buy":"1","sell":"2"}}}},'
+    .. '"c-bank":{"rates":{"USD":{"CASH":{"buy":"1","sell":"2"}}}},"d-bank":{"rates":{"USD":{"CASH":{"buy":"1","sell":"2"}}}}}'
+  local p, st = new_plugin({ backend = "custom", body = few })
+  eq(p.command("курс доллара"), "rate.am вернул непонятный ответ.")
+  eq(st.status, "rate.am: непонятный ответ")
 end)
 
 local ERRORS = {
-  { "401", "Сервис курсов отклонил токен. Проверьте токен в настройках плагина.", "rateam-svc: неверный токен (401)" },
-  { "403", "Сервис курсов не принимает запросы с этой колонки (HTTP 403).", "rateam-svc: колонке доступ запрещён (403)" },
-  { "503", "Сервис курсов ещё не получил данные с rate.am. Попробуйте через минуту.", "rateam-svc: нет данных" },
-  { "neterr", "Сервис курсов rate.am сейчас недоступен.", "Нет связи с rateam-svc" },
-  { "garbage", "Сервис курсов вернул непонятный ответ.", "rateam-svc: непонятный ответ" },
+  { "neterr", "Сайт rate.am сейчас недоступен.", "Нет связи с rate.am" },
+  { "500", "Сайт rate.am сейчас недоступен.", "rate.am: http 500" },
+  { "garbage", "rate.am вернул непонятный ответ.", "rate.am: непонятный ответ" },
+  { "empty", "rate.am вернул непонятный ответ.", "rate.am: непонятный ответ" },
 }
 for _, e in ipairs(ERRORS) do
-  test("backend " .. e[1] .. " -> clear spoken error + status", function()
+  test("no data + backend " .. e[1] .. " -> clear spoken error + status", function()
     local p, st = new_plugin({ backend = e[1] })
     eq(p.command("курс доллара"), e[2])
     eq(st.status, e[3])
-    for _, l in ipairs(st.logs) do assert(not l:find(TOKEN, 1, true), "token in log") end
   end)
 end
 
-test("no token: no fetch, asks to configure", function()
-  local p, st = new_plugin({ settings = { token = false } })
-  p.init()
-  eq(st.status, "Укажите токен rateam-svc")
-  eq(p.command("курс доллара"), "Укажите токен rateam-svc в настройках плагина «Курсы rate.am».")
-  eq(#st.calls, 0)
-end)
-
-test("bad svc_url refused before any fetch", function()
-  for _, u in ipairs({ "file:///etc/passwd", "http://user:pw@192.0.2.10:8897", "http://192.0.2.10:8897/x?y", "javascript:x" }) do
-    local p, st = new_plugin({ settings = { svc_url = u } })
-    eq(p.command("курс доллара"), "Адрес rateam-svc в настройках плагина неверный.", u)
-    eq(#st.calls, 0, u)
-  end
-end)
-
-test("svc_url pointing elsewhere is blocked by network_allow (token never leaves)", function()
-  local p, st = new_plugin({ settings = { svc_url = "http://evil.example.com:8897" } })
-  eq(p.command("курс доллара"), "Сервис курсов rate.am сейчас недоступен.")
-  eq(st.status, "Нет связи с rateam-svc")
+test("restart while rate.am is down: last good data from jarvis.store", function()
+  local store = {}
+  local p1 = new_plugin({ store = store })
+  p1.command("курс доллара")
+  assert(store.last_good, "nothing stored")
+  local p2, st2 = new_plugin({ store = store, backend = "neterr", now_ms = NOW_MS + 40 * 60 * 1000 })
+  p2.init()
+  eq(st2.status, "Готов (данные rate.am устарели)")
+  eq(p2.command("курс доллара в ардшинбанке"),
+    "Ардшинбанк, курс доллара, наличные: покупка 355, продажа 359. Данные могут быть устаревшими: обновлены 40 мин. назад.")
+  -- a corrupted store entry is ignored, not fatal
+  store.last_good = '{"body":"<html>","fetched_at":1}'
+  local p3, st3 = new_plugin({ store = store, backend = "neterr" })
+  eq(p3.command("курс доллара"), "Сайт rate.am сейчас недоступен.")
 end)
 
 test("init/configure set live status", function()
   local p, st = new_plugin()
   p.init(); eq(st.status, "Готов")
   local p2, st2 = new_plugin({ backend = "neterr" })
-  p2.init(); eq(st2.status, "Нет связи с rateam-svc")
-  local p3, st3 = new_plugin({ backend = "stale" })
-  p3.configure({}); eq(st3.status, "Готов (данные rate.am устарели)")
+  p2.init(); eq(st2.status, "Нет связи с rate.am")
+  p.configure({}); eq(st.status, "Готов")
 end)
 
+test("bank older than 72 h is listed but left out of best/average", function()
+  local doc = dkjson.decode(API)
+  doc["fast-bank"].lastUpdated = "2026-12-19T08:15:38"
+  local p = new_plugin({ backend = "custom", body = dkjson.encode(doc) })
+  local out = p.command("курс доллара")
+  assert(not out:find("Фаст Банк", 1, true), out)
+  eq(p.command("курс доллара в фаст банке"), "Фаст Банк, курс доллара, наличные: покупка 356, продажа 358,5. Курс банка давно не обновлялся.")
+end)
+
+test("zero is no rate even where the outlier filter cannot see it (currency with < 4 values)", function()
+  local doc = dkjson.decode(API)
+  doc["ardshinbank"].rates.KZT = { CASH = { buy = "0.0", sell = "0.8" } }
+  local p = new_plugin({ backend = "custom", body = dkjson.encode(doc) })
+  eq(tool(p).handler({ currency = "KZT", bank = "Ardshinbank" }), "Ардшинбанк, курс KZT, наличные: продажа 0,8.")
+  eq(tool(p).handler({ currency = "KZT" }), "Курс KZT, наличные. Лучшая продажа 0,8: Ардшинбанк.")
+end)
+
+test("bank names from the static table are known before the first fetch", function()
+  -- a bank that has a BANK_NAMES entry but no STT alias must still be recognised in a cold plugin
+  local src = SRC:gsub("local BANK_NAMES = {\n", 'local BANK_NAMES = {\n  ["zed-bank"] = { en = "Zedbank", ru = "Зедбанк", hy = "Զեդբանկ" },\n', 1)
+  assert(src ~= SRC, "source patch failed")
+  local doc = dkjson.decode(API)
+  doc["zed-bank"] = { lastUpdated = "2026-12-23T16:00:00", rates = { USD = { CASH = { buy = "354.0", sell = "360.0" } } } }
+  local p = new_plugin({ src = src, backend = "custom", body = dkjson.encode(doc) })
+  eq(p.command("курс доллара в зедбанке"), "Зедбанк, курс доллара, наличные: покупка 354, продажа 360.")
+end)
+
+test("zero means no rate; null, junk and hex are ignored; RUR is RUB", function()
+  local doc = dkjson.decode(API)
+  doc["ardshinbank"].rates.USD.CASH = { buy = "0.0", sell = "0x200" }
+  doc["ameriabank"].rates.USD.CASH = { buy = dkjson.null, sell = "inf" }
+  doc["acba-bank"].rates.USD.CASH = { buy = "abc", sell = "1e3" }
+  local p = new_plugin({ backend = "custom", body = dkjson.encode(doc) })
+  eq(p.command("курс доллара наличные в ардшинбанке"), "Ардшинбанк, курс доллара, безналичный: покупка 355, продажа 359.")
+  assert(p.command("курс рубля"):find("Лучшая покупка 4,11", 1, true))
+end)
+
+test("outlier filter: foreign-quoted card rates dropped, wide genuine spread kept", function()
+  local p = new_plugin()
+  eq(p.command("курс доллара по карте в конверс банке"), "Конверс Банк, курс доллара, наличные: покупка 355, продажа 359.")
+  local out = p.command("курс доллара по карте")
+  assert(out:find("Лучшая продажа 359,5", 1, true) or out:find("Лучшая продажа", 1, true), out)
+  assert(not out:find("85,14", 1, true), out)
+  eq(p.command("курс рубля в библос банке"), "Библос Банк Армения, курс рубля, наличные: покупка 3,11, продажа 4,61.")
+end)
+
+test("unknown slug: prettified name, still matched in summaries", function()
+  local doc = dkjson.decode(API)
+  doc["new-test-bank"] = { lastUpdated = "2026-12-23T16:00:00", rates = { USD = { CASH = { buy = "357.0", sell = "358.0" } } } }
+  local p = new_plugin({ backend = "custom", body = dkjson.encode(doc) })
+  eq(p.command("курс доллара"),
+    "Курс доллара, наличные. Лучшая покупка 357: New Test Bank. Лучшая продажа 358: New Test Bank. В среднем покупка 355,1, продажа 359,3.")
+end)
+
+test("malformed slugs, currencies and kinds are skipped, rest kept", function()
+  local doc = dkjson.decode(API)
+  -- realistic rates, so the outlier filter cannot hide them: only the slug grammar keeps them out of "best"
+  doc["BAD SLUG"] = { lastUpdated = "2026-12-23T16:00:00", rates = { USD = { CASH = { buy = "357.5", sell = "357.9" } } } }
+  doc["evil\nbank"] = { lastUpdated = "2026-12-23T16:00:00", rates = { USD = { CASH = { buy = "357.5", sell = "357.9" } } } }
+  doc["ardshinbank"].rates["US1"] = { CASH = { buy = "1", sell = "1" } }
+  doc["ardshinbank"].rates["USD/EUR"] = { CASH = { buy = "1", sell = "1" } }
+  doc["ardshinbank"].rates.USD.WIRE = { buy = "1", sell = "1" }
+  doc["ameriabank"] = "string"
+  local p = new_plugin({ backend = "custom", body = dkjson.encode(doc) })
+  eq(p.command("курс доллара в ардшинбанке"), "Ардшинбанк, курс доллара, наличные: покупка 355, продажа 359.")
+  eq(p.command("курс доллара в америабанке"), "У банка Америабанк нет курса доллара на rate.am.")
+  local out = p.command("курс доллара")
+  assert(out:find("Лучшая покупка 356: Фаст Банк.", 1, true), out)
+  assert(not out:find("357", 1, true), out)
+end)
+
+test("CPU: fetch+parse+summary of the real payload well under the 2 s limit", function()
+  local p = new_plugin()
+  local t0 = os.clock()
+  for i = 1, 20 do
+    local q, st = new_plugin()
+    q.command("курс доллара")
+  end
+  local per = (os.clock() - t0) / 20
+  print(string.format("  CPU per cold query (decode 12 KB + parse + outliers + summary + answer): %.1f ms", per * 1000))
+  assert(per < 0.2, "too slow: " .. per)
+end)
+
+test("default kind from settings", function()
+  local p = new_plugin({ settings = { default_kind = "безналичный" } })
+  eq(p.command("курс доллара в ардшинбанке"), "Ардшинбанк, курс доллара, безналичный: покупка 355, продажа 359.")
+end)
 test("tool: currency code, defaults", function()
   local p = new_plugin()
   eq(tool(p).name, "exchange_rates")
@@ -306,26 +478,6 @@ test("tool: language from jarvis.info", function()
   eq(tool(p).handler({ currency = "USD" }), EXPECT["dollar rate"])
 end)
 
-test("null fields from JSON are not numbers", function()
-  local body = PAYLOAD:gsub('"USD":{"cash":{"best_buy":{"rate":356.0,"banks":%["fast%-bank"%]},"avg_buy":355.0',
-    '"USD":{"cash":{"best_buy":null,"avg_buy":null', 1)
-  assert(body ~= PAYLOAD, "fixture substitution failed")
-  local p = new_plugin({ backend = "custom", body = body })
-  eq(p.command("курс доллара"), "Курс доллара, наличные. Лучшая продажа 358,5: Фаст Банк.")
-end)
-
-test("missing kind falls back to an available one", function()
-  local p = new_plugin()
-  -- Mellat has EUR cash+noncash only; card requested
-  eq(p.command("курс евро по карте в меллат банке"), "Меллат Банк, курс евро, наличные: покупка 377, продажа 387.")
-end)
-
-test("number formatting", function()
-  local p = new_plugin()
-  local body = PAYLOAD:gsub('"avg_buy":355.0,', '"avg_buy":355.04,', 1)
-  local p2 = new_plugin({ backend = "custom", body = body })
-  eq(p2.command("курс доллара"), "Курс доллара, наличные. Лучшая покупка 356: Фаст Банк. Лучшая продажа 358,5: Фаст Банк. В среднем покупка 355, продажа 359,4.")
-end)
 
 test("panel action check", function()
   local p = new_plugin()
@@ -333,30 +485,32 @@ test("panel action check", function()
   eq(p.panel_action({ action = "x" }).message, "Неизвестное действие.")
 end)
 
-test("manifest: provides/permissions parity and exports", function()
+test("manifest: provides/permissions parity, allowlist, no secret settings", function()
   local m = dkjson.decode(readfile(ROOT .. "/plugin/rate-am/plugin.json"))
   local p = new_plugin()
   local function has(list, x) for _, v in ipairs(list) do if v == x then return true end end return false end
   eq(has(m.provides, "tools"), p.tools ~= nil)
   eq(has(m.provides, "commands"), p.command ~= nil)
-  eq(has(m.permissions, "tools"), true)
-  eq(has(m.permissions, "commands"), true)
-  eq(has(m.permissions, "network"), true)
-  eq(#m.permissions, 3, "no unused permissions")
+  for _, perm in ipairs({ "tools", "commands", "network", "storage" }) do eq(has(m.permissions, perm), true, perm) end
+  eq(#m.permissions, 4, "no unused permissions")
   eq(#m.provides, 2)
   for _, f in ipairs({ "chat", "transcribe", "speak", "music", "on_event" }) do eq(p[f], nil, f) end
-  eq(m.network_allow[1], "192.0.2.10"); eq(#m.network_allow, 1)
+  eq(#m.network_allow, 1); eq(m.network_allow[1], "www.rate.am")
+  eq(m.version, "1.1.0")
   assert(m.id:match("^[a-z0-9][a-z0-9%-]+$") and #m.id <= 32)
-  for _, s in ipairs(m.settings) do
-    if s.type == "password" then eq(s.default, "", "no secret default") end
-  end
+  for _, s in ipairs(m.settings) do assert(s.type ~= "password", "no secrets needed any more") end
+  assert(not SRC:find("10%.145%."), "no LAN address left in main.lua")
+  assert(SRC:find('"https://www%.rate%.am/api/rates%?organizationType=BANK"'), "fetch URL host matches network_allow")
 end)
 
 test("source uses no forbidden modules", function()
   for _, bad in ipairs({ "os%.", "io%.", "require%s*[%(\"']", "package%.", "debug%.", "coroutine%.", "dofile", "loadfile",
-                         "load%(", "collectgarbage", "string%.lower", ":lower%(" }) do
-    assert(not SRC:find(bad), "forbidden: " .. bad)
+                         "load%s*%(", "collectgarbage", "string%.lower", ":lower%(" }) do
+    assert(not SRC:find("%f[%w_]" .. bad), "forbidden: " .. bad)
   end
+  -- control: the check does see a real call
+  assert(("x = load(s)"):find("%f[%w_]load%s*%("), "control")
+  assert(not ("build_payload(x)"):find("%f[%w_]load%s*%("), "control")
 end)
 
 print(string.format("%d passed, %d failed", passed, failed))

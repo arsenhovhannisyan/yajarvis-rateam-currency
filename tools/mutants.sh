@@ -1,5 +1,9 @@
 #!/bin/sh
-# Mutation controls: each mutant must make at least one test FAIL. Prints KILLED / SURVIVED per mutant.
+# Mutation controls: each mutant must make at least one test FAIL. svc/ mutants cover the deprecated
+# rateam-svc (code kept, tests kept); lua-* cover the live plugin.
+# Not listed because they are equivalent mutants (no observable effect, checked 2026-12-23):
+#   num(): in 1.1 every value it sees is computed in Lua (number or nil), so "if v then return v" behaves the same;
+#   currency-key grammar: a non-[A-Z]{3} key can never be asked for, so accepting it changes no answer. Prints KILLED / SURVIVED per mutant.
 #   sh tools/mutants.sh
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -44,13 +48,24 @@ run zero-rate-accepted   svc/rateam_parse.py "math.isfinite(v) and 0 < v < 1e7" 
 run text-row-skip-gone   svc/rateam_parse.py "if data[p:p + 1] == b\"T\":" "if False:" "$PYP"
 run non-bank-included    svc/rateam_parse.py "if org and org[\"type\"] and org[\"type\"] != org_type:" "if False:" "$PYP"
 run code-grammar-loose   svc/rateam_parse.py "_CODE_RE = re.compile(r\"[a-z0-9][a-z0-9-]{0,63}\")" "_CODE_RE = re.compile(r\"\\w.*\", re.S)" "$PYP"
+run unbounded-stale-wait svc/rateam_svc.py "ev.wait(timeout=self.wait_s if have_data else 2 * self.deadline_s + 1)" "ev.wait(timeout=2 * self.deadline_s + 1)" "$PYS"
 run lua-unknown-words-ok plugin/rate-am/main.lua "if #unknown > 0 then return nil end" "" "$LUA"
-run lua-null-as-number   plugin/rate-am/main.lua "if type(v) == \"number\" and v == v and v > 0 and v < 1e7 then return v end" "if v then return v end" "$LUA"
-run lua-no-url-check     plugin/rate-am/main.lua "if not u:match(\"^https?://[%w%.%-]+:?%d*\$\") then return nil end" "" "$LUA"
-run lua-no-token-check   plugin/rate-am/main.lua "if token == \"\" then set_status(\"Укажите токен rateam-svc\"); return nil, m.no_token end" "" "$LUA"
 run lua-goal-swapped     plugin/rate-am/main.lua "BUY_WORDS[w] then
         verb = verb or \"buy\"" "BUY_WORDS[w] then
         verb = verb or \"sell\"" "$LUA"
-run lua-stale-ignored    plugin/rate-am/main.lua "if data.stale == true and type(data.age_s) == \"number\" then" "if false then" "$LUA"
-run unbounded-stale-wait svc/rateam_svc.py "ev.wait(timeout=self.wait_s if have_data else 2 * self.deadline_s + 1)" "ev.wait(timeout=2 * self.deadline_s + 1)" "$PYS"
-run lua-403-as-401       plugin/rate-am/main.lua "if res.status == 403 then" "if res.status == 4030 then" "$LUA"
+run lua-ttl-ignored      plugin/rate-am/main.lua "local fresh = cache.banks ~= nil and now - cache.fetched_at < TTL_S" "local fresh = false" "$LUA"
+run lua-no-backoff       plugin/rate-am/main.lua "local backoff = cache.last_error ~= nil and cache.last_attempt ~= nil and now - cache.last_attempt < RETRY_S" "local backoff = false" "$LUA"
+run lua-stale-flag-off   plugin/rate-am/main.lua "data.stale = data.age_s >= TTL_S" "data.stale = false" "$LUA"
+run lua-stale-note-gone  plugin/rate-am/main.lua "if data.stale == true and type(data.age_s) == \"number\" then" "if false then" "$LUA"
+run lua-outlier-off      plugin/rate-am/main.lua "if (p.buy and (p.buy < lo or p.buy > hi)) or (p.sell and (p.sell < lo or p.sell > hi)) then" "if false then" "$LUA"
+run lua-outlier-narrow   plugin/rate-am/main.lua "local OUTLIER_FACTOR = 2.0" "local OUTLIER_FACTOR = 1.3" "$LUA"
+run lua-zero-accepted    plugin/rate-am/main.lua "v ~= v or v <= 0 or v >= 1e7" "v ~= v or v < 0 or v >= 1e7" "$LUA"
+run lua-hex-accepted     plugin/rate-am/main.lua "not v:match(\"^[0-9]+%.?[0-9]*\$\")" "false" "$LUA"
+run lua-old-included     plugin/rate-am/main.lua "    if not rec.old then" "    if true then" "$LUA"
+run lua-partial-accepted plugin/rate-am/main.lua "if n < MIN_BANKS then return nil, \"bad\" end" "" "$LUA"
+run lua-no-store-restore plugin/rate-am/main.lua "if not cache.banks and not cache.last_attempt then restore_from_store() end" "" "$LUA"
+run lua-no-store-save    plugin/rate-am/main.lua "pcall(jarvis.store.set, STORE_KEY, { body = res.body, fetched_at = now })" "" "$LUA"
+run lua-rur-alias-gone   plugin/rate-am/main.lua "cur = CUR_ALIAS[cur] or cur" "cur = cur" "$LUA"
+run lua-slug-loose       plugin/rate-am/main.lua "return type(code) == \"string\" and #code <= 64 and code:match(\"^[a-z0-9][a-z0-9%-]*\$\") ~= nil" "return type(code) == \"string\"" "$LUA"
+run lua-best-sell-max    plugin/rate-am/main.lua "if x[1] < low then low = x[1] end" "if x[1] > low or low == math.huge then low = x[1] end" "$LUA"
+run lua-names-static-gone plugin/rate-am/main.lua "for code in pairs(BANK_NAMES) do known_banks[code] = bank_record(code) end" "" "$LUA"

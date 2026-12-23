@@ -1,7 +1,8 @@
 """Install/update the rate-am plugin on the YaJarvis speaker and set its settings.
 
-Touches ONLY plugin id "rate-am". Run as root (reads /etc/rateam-svc/token):
+Touches ONLY plugin id "rate-am". Run as root (reads the panel password from yajarvis/secrets):
     sudo -n python3 -I tools/speaker_install.py            # upload dist/rate-am.zip, set settings, enable
+    sudo -n python3 -I tools/speaker_install.py --fresh    # DELETE rate-am first (drops leftover saved settings), then install
     sudo -n python3 -I tools/speaker_install.py --status   # only show rate-am status
     sudo -n python3 -I tools/speaker_install.py --check    # run the panel action "check" (tool handler)
     sudo -n python3 -I tools/speaker_install.py --ask "курс доллара"
@@ -20,7 +21,6 @@ SPEAKER = os.environ.get("YAJ_PANEL", "http://192.0.2.21:8080")
 YAJ = "/opt/yajarvis"
 PASSWORD_FILE = YAJ + "/secrets/panel-password"
 HA_TOKEN_FILE = YAJ + "/secrets/yajarvis-ha-token"
-SVC_TOKEN_FILE = "/etc/rateam-svc/token"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZIP = os.path.join(ROOT, "dist", "rate-am.zip")
 PID = "rate-am"
@@ -84,6 +84,11 @@ def main():
         st, d = api("POST", f"/api/plugins/{PID}/actions/check", {"step": "", "value": ""})
         print(st, json.dumps(d, ensure_ascii=False))
         return
+    if args[:1] == ["--fresh"] and mine():
+        st, d = api("DELETE", f"/api/plugins/{PID}")
+        print("removed old rate-am:", st, d if st != 200 else "ok")
+        if st != 200:
+            sys.exit("remove failed")
     with open(ZIP, "rb") as f:
         blob = f.read()
     for attempt in range(6):
@@ -96,8 +101,7 @@ def main():
         sys.exit("upload failed")
     print("uploaded:", json.dumps({k: d.get(k) for k in ("ok", "changed", "reboot_from")}),
           (d.get("plugin") or {}).get("version"))
-    st, d = api("POST", f"/api/plugins/{PID}/settings",
-                {"svc_url": "http://192.0.2.10:8897", "token": read(SVC_TOKEN_FILE), "default_kind": "наличные"})
+    st, d = api("POST", f"/api/plugins/{PID}/settings", {"default_kind": "наличные"})
     print("settings:", st, d if st != 200 else "ok")
     st, d = api("POST", f"/api/plugins/{PID}/enable", {"on": True})
     print("enable:", st, d if st != 200 else "ok")

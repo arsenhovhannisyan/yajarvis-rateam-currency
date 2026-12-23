@@ -2,152 +2,119 @@
 
 You can ask the speaker «курс доллара», «где выгоднее купить евро» or «курс доллара в Ардшинбанке» and get rate.am's bank rates in AMD. The LLM can also call the `exchange_rates` tool.
 
+Since **1.1.0 the plugin is self-contained**: the speaker fetches rate.am itself. Nothing runs on rates-host any more.
+
 ```
- Mini 3 speaker (192.0.2.21)                      rates-host (192.0.2.10)                   internet
- ┌──────────────────────────────┐  HTTP + Bearer   ┌──────────────────────────────┐   HTTPS   ┌──────────────┐
- │ YaJarvis 0.11.2              │ ───────────────▶ │ rateam-svc.service :8897     │ ────────▶ │ www.rate.am  │
- │  plugin rate-am (Lua)        │  GET /rates      │  python3 stdlib, DynamicUser │           │  RSC payload │
- │   command(): RU/EN/HY phrases│  ?currency=USD   │  10-min cache, stale-on-error│           │  /api/rates  │
- │   tool exchange_rates        │ ◀─────────────── │  compact JSON (~3 KB/currency)│ ◀──────── │              │
- └──────────────────────────────┘                  └──────────────────────────────┘           └──────────────┘
-```
-
-Parsing rate.am's 520 KB page in Lua on the speaker isn't viable (2 s CPU, 12 MB limits). rateam-svc does the parsing and serves the speaker a small JSON.
-
-## Files
-
-| Path | What |
-|---|---|
-| `svc/rateam_parse.py` | rate.am parsers (RSC flight payload + `/api/rates` JSON), outlier filter, summary builder |
-| `svc/rateam_svc.py` | HTTP service: IP allowlist, then Bearer token, cache, upstream fetch with total deadline |
-| `deploy/rateam-svc.service` | systemd unit (DynamicUser, LoadCredential token, hardening) |
-| `deploy/install.sh` | idempotent install/update of the service (`--rotate` makes a new token) |
-| `plugin/rate-am/{plugin.json,main.lua}` | YaJarvis Lua plugin |
-| `tools/build_zip.py` | builds `dist/rate-am.zip` (plugin.json + main.lua only) |
-| `tools/speaker_install.py` | uploads the zip to the speaker, sets settings, enables it. Also has `--status`, `--check` and `--ask` |
-| `tools/crosscheck.py` | independent numbers straight from rate.am `/api/rates`, to compare with what the plugin says |
-| `tools/mutants.sh` | mutation controls (each mutant must break a test) |
-| `tests/` | `test_parse.py`, `test_svc.py` (real sockets) and `lua/run_tests.lua` (sandboxed plugin harness), plus fixtures |
-
-## rateam-svc
-
-- **Listens on** `192.0.2.10:8897` and `127.0.0.1:8897`. Ports 8896 and 8899 belong to other services.
-- **Order of checks for each connection:**
-  1. **Source IP.** It must be `192.0.2.21` (the speaker) or `127.0.0.1`. Any other IP gets a fixed `403` and the connection closes before the request is read. A request from rates-host's own LAN IP (`curl http://192.0.2.10:8897`) has source 192.0.2.10, so it gets 403. That is intended. Use 127.0.0.1 for local checks.
-  2. **Token.** The request needs `Authorization: Bearer <token>`. The token is compared with `hmac.compare_digest`, and a missing or wrong token gets `401`. No upstream work happens before this check passes.
-  3. **Route.** Only `GET /rates` is served, with an optional `?currency=USD[,EUR…]` (up to 5 ASCII `[A-Z]{3}` codes). A bad query gets 400, any other path 404, and any other method 405.
-- **Limits.** At most 16 requests are in flight; the next one gets `503` with `Retry-After`. Each client socket has a 10 s read timeout. Each upstream fetch has a total deadline of 8 s (connect, headers and body) and a 4 MB cap.
-- **Cache.**
-  - Data is reused for 10 minutes. After that, the next request triggers one refresh (single-flight: other callers wait for that one fetch).
-  - If the refresh fails, the service serves the last good data with `"stale": true`, `age_s` and `last_error`, and doesn't try rate.am again for 60 s. This keeps voice answers fast while rate.am is down.
-  - If there has never been any data, it answers `503` with `Retry-After: 30`.
-  - Bank names in en, hy and ru are refreshed in the background at most once a day. After a failure they are retried after 10 minutes.
-- **Token file.** `/etc/rateam-svc/token`, `root:root 0600`. systemd passes it to the service through `LoadCredential`, and the process runs as a throw-away `DynamicUser`. The plugin setting «Токен rateam-svc» holds the same value. The token is not in git and not in the zip.
-- **Logs.** `journalctl -u rateam-svc` shows one line per request (IP, request line, status) and one per refresh. Headers and tokens are never logged.
-
-### Response (`GET /rates?currency=USD`)
-
-```json
-{"banks":[{"code":"ardshinbank","name":"Ardshinbank","name_ru":"Ардшинбанк","name_hy":"Արդշինբանկ",
-           "updated":1798044313,"old":false,
-           "rates":{"USD":{"cash":{"buy":355.0,"sell":359.0},"noncash":{"buy":355.0,"sell":359.0}}}}, …],
- "summary":{"USD":{"cash":{"best_buy":{"rate":356.0,"banks":["fast-bank"]},"avg_buy":355.0,
-                           "best_sell":{"rate":358.5,"banks":["fast-bank"]},"avg_sell":359.4062,"n_buy":16,"n_sell":16}, …}},
- "source":"rate.am","via":"rsc","fetched_at":1798050000,"age_s":12,"stale":false,"last_error":null,"warnings":3}
+ Mini 3 speaker (192.0.2.21)                                       internet
+ ┌─────────────────────────────────────────────┐   HTTPS GET (~12 KB)  ┌──────────────────────────────────────────────┐
+ │ YaJarvis 0.11.2 · plugin rate-am 1.1.0 (Lua)│ ────────────────────▶ │ www.rate.am/api/rates?organizationType=BANK  │
+ │  command(): RU/EN/HY phrases, no LLM        │ ◀──────────────────── │ {slug:{lastUpdated, rates:{CUR:{CASH|…}}}}   │
+ │  tool exchange_rates                        │   every ≥10 min       └──────────────────────────────────────────────┘
+ │  parse → outlier filter → best/avg → speech │
+ │  cache: memory 10 min + last good in store  │
+ └─────────────────────────────────────────────┘
 ```
 
-- `buy` and `sell` are from the bank's side, as on rate.am. `best_buy` is the highest price a bank pays (the best place to sell your currency). `best_sell` is the lowest price a bank asks (the best place to buy).
-- `kind` is `cash`, `noncash` (rate.am CLEARING) or `card`. `RUR` is reported as `RUB`.
-- A bank whose rate is more than 72 h old is still listed, with `old: true`, but is left out of `summary`.
-- Rates rate.am quotes in another currency, such as Converse card USD 78.62 (that is RUB per USD), are dropped. The filter is ×2 around the per-currency median, and each drop counts in `warnings`.
-- rate.am uses `"0.0"` to mean "no rate". Values that are zero, negative or not numbers are ignored.
+## Data source
 
-### Install / update / verify
+- **Endpoint.** `GET https://www.rate.am/api/rates?organizationType=BANK` returns about 12 KB of JSON in ~2 s. It isn't documented and needs no authentication.
+  - The `organizationType` value is case-sensitive: `BANK` works, `bank` returns `{}`.
+  - The answer has rates only, no bank names.
+- **Redirects.** `www.rate.am` answers 200 directly for any User-Agent. The apex `rate.am` redirects (301) to the `www` root and drops the path, so the plugin calls `www` only and `network_allow` is just `["www.rate.am"]`.
+- **Bank names.** These come from a static table `BANK_NAMES` (slug → en/ru/hy) inside `main.lua`. `tools/gen_bank_names.py` generates it from the banks page's RSC payload (see "Bank list changed" below). A slug missing from the table is spoken as a prettified slug (`new-test-bank` → "New Test Bank").
 
-```sh
-cd /opt/yajarvis/rateam
-sudo -n sh deploy/install.sh                        # copies svc/*.py to /opt/rateam-svc, unit, restart
-TOK=$(sudo -n cat /etc/rateam-svc/token)
-curl -s -H "Authorization: Bearer $TOK" http://127.0.0.1:8897/rates?currency=USD | head -c 300   # 200
-curl -s -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer nope' http://127.0.0.1:8897/rates   # 401
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOK" http://192.0.2.10:8897/rates # 403 (source not allowlisted)
-```
+## Plugin behaviour
 
-To rotate the token, run `sudo -n sh deploy/install.sh --rotate`, then run `sudo -n python3 -I tools/speaker_install.py` again. It uploads the same zip and sets the new token.
-
-### Rollback
-
-```sh
-sudo -n systemctl disable --now rateam-svc
-sudo -n mv /etc/systemd/system/rateam-svc.service /opt/rateam-svc/ && sudo -n systemctl daemon-reload
-# optional: sudo -n mv /opt/rateam-svc /etc/rateam-svc /root/rateam-backup-$(date +%F)/
-```
-
-Nothing else on rates-host depends on it. Once the service is gone, the plugin answers «Сервис курсов rate.am сейчас недоступен».
-
-## Plugin `rate-am`
-
+- **Parsing** follows the same rules as the Python reference `svc/rateam_parse.py`, and a parity test checks the two agree.
+  - Each field is optional. A bad bank, currency or pair is skipped; one bad entry never breaks the rest.
+  - Slugs must match ASCII `^[a-z0-9][a-z0-9-]*$` (≤64), and currencies must be three uppercase letters `A–Z`. Cross pairs and other keys are ignored.
+  - `CASH` → cash, `CLEARING` → noncash, `CARD` → card. `RUR` is reported as `RUB`.
+  - Rates are accepted only as plain decimals greater than 0. `"0.0"` means no rate on rate.am, and hex, `inf`, `nan`, `null` and junk are ignored.
+- **Outlier filter.** For each currency the plugin takes the median of all buy and sell values. A pair outside [median/2, median×2] is dropped. This removes rates quoted in another currency, such as Converse card USD 78.62 (that is RUB per USD), but keeps genuine wide spreads such as Byblos RUB cash 3.11.
+- **Summary.**
+  - `best_buy` is the highest price a bank pays (the best place to sell your currency). `best_sell` is the lowest price a bank asks (the best place to buy). Banks that tie are all named, and the plugin also gives the averages.
+  - A bank not updated for more than 72 h is still answered individually, with «Курс банка давно не обновлялся», but is left out of best and average.
+- **Cache and failures.**
+  - Data is reused for 10 minutes. After that, the next query fetches again.
+  - If the fetch fails (network error, HTTP error, unparsable JSON, or fewer than 5 banks), the plugin keeps the last good data and adds «Данные могут быть устаревшими: обновлены N мин. назад». It doesn't retry for 60 s, so voice answers stay fast while rate.am is down.
+  - The last good answer is also saved in `jarvis.store` (key `last_good`, ~12 KB). After a restart while rate.am is down, the plugin still answers, with the stale note.
+  - With no data at all, it says «Сайт rate.am сейчас недоступен» or «rate.am вернул непонятный ответ».
+- **Status card.**
+  - `Готов` after a successful fetch, or `Готов (данные rate.am устарели)` when serving stale data.
+  - Otherwise the exact problem: `Нет связи с rate.am`, `rate.am: http 503` or `rate.am: непонятный ответ`.
+- **Limits.** Lua limits are 2 s CPU, 12 MB memory and 20 s wall time per call.
+  - The fetch has `timeout_ms = 8000`.
+  - In the lua5.4 harness on rates-host, a cold query (decoding 12 KB with pure-Lua dkjson, parse, outliers, summary, answer) takes about 5 ms of CPU. On the speaker JSON decoding is native and costs even less.
 - **Manifest.**
-  - Exports and permissions match: `provides: ["tools","commands"]` with `permissions: ["tools","commands","network"]`.
-  - `network_allow: ["192.0.2.10"]` is an exact-host rule. It matches the IP literal in the URL, so the token can't be sent to any other host even if `svc_url` is changed.
-  - `min_core: 0.11.0`. The plugin uses no API beyond 0.11.0.
-- **Settings.** `svc_url` (default `http://192.0.2.10:8897`), `token` (password, empty by default), and `default_kind` (наличные / безналичный / по карте).
-- **Status card.** Shows `Готов` after a successful fetch, `Готов (данные rate.am устарели)` when the data is stale, or the exact problem: no token, `Нет связи с rateam-svc`, `доступ запрещён (401)` and so on. `init`, `configure` and every query refresh it.
-- **Panel button** «Проверить курс доллара» runs the tool handler and shows the answer.
+  - `provides: ["tools","commands"]`, `permissions: ["tools","commands","network","storage"]`, `network_allow: ["www.rate.am"]`, `min_core: 0.11.0`.
+  - The plugin needs no secrets. The only setting is «Курс по умолчанию» (наличные / безналичный / по карте), plus the panel button «Проверить курс доллара».
 - **Tool** `exchange_rates(currency, bank?, kind?, goal?, lang?)`.
-  - `currency` can be an ISO code or a word («доллар»).
+  - `currency` is an ISO code or a word («доллар»).
   - `goal` is `rate` by default, or `buy` / `sell` for "where is it cheapest to buy / best to sell".
   - The answer is short text ready for speech.
-- **Voice commands.** The incoming text is lowercase with ё→е. Every word in the phrase must be recognised, and the phrase needs a trigger and a currency. Otherwise the plugin returns `nil` and YaJarvis or the LLM handles the phrase, so «переведи слово доллар» isn't captured. Examples:
+- **Voice commands.** The incoming text is lowercase with ё→е. Every word must be recognised, and the phrase needs a trigger plus a currency. Otherwise the plugin returns `nil` and YaJarvis or the LLM handles the phrase, so «переведи слово доллар» isn't captured. Examples:
   - RU: «курс доллара/евро/рубля/фунта…», «какой курс доллара сегодня», «почём доллар», «курс доллара безналичный / по карте», «где выгоднее купить/продать/поменять доллар», «курс доллара в Ардшинбанке / в ай ди банке», «курс доллара и евро».
   - EN: «dollar rate», «what's the USD rate at Ardshinbank», «where to buy euro».
   - HY: «դոլարի փոխարժեքը», «դոլարի փոխարժեքը արդշինբանկում», «որտեղ գնել դոլար».
 - **Numbers for TTS.** Decimal comma in RU/HY, trailing zeros dropped: «покупка 355, продажа 359», «4,11».
 
-### Reinstall the plugin
+## Install / reinstall
 
 ```sh
 cd /opt/yajarvis/rateam
-python3 -I tools/build_zip.py                       # -> dist/rate-am.zip
-sudo -n python3 -I tools/speaker_install.py         # login, POST /api/plugins/upload, settings (token from /etc/rateam-svc/token), enable
+python3 -I tools/build_zip.py                         # -> dist/rate-am.zip (plugin.json + main.lua only)
+sudo -n python3 -I tools/speaker_install.py           # login, POST /api/plugins/upload, settings, enable
+sudo -n python3 -I tools/speaker_install.py --fresh   # same, but DELETE rate-am first (drops leftover saved settings)
 sudo -n python3 -I tools/speaker_install.py --status
-sudo -n python3 -I tools/speaker_install.py --check # panel action -> tool handler on the speaker
+sudo -n python3 -I tools/speaker_install.py --check   # panel action -> tool handler on the speaker
 sudo -n python3 -I tools/speaker_install.py --ask "курс доллара"   # command path, speak=false
 ```
 
-Only send `--ask` phrases the plugin handles. Anything else goes to the assistant's LLM through the openclaw-alfred bridge. Bump `version` in `plugin.json` for every change.
+- Only send `--ask` phrases the plugin handles. Anything else goes to the assistant's LLM through the openclaw-alfred bridge.
+- Bump `version` in `plugin.json` for every change.
+- The YaJarvis core keeps saved values for settings that a newer manifest no longer declares, and `set_settings` can't remove them. To get rid of such values, use `--fresh`. It uninstalls first, which also clears the `jarvis.store` data.
+- To remove the plugin: Panel → Плагины → «Курсы rate.am» → удалить, or run `DELETE /api/plugins/rate-am`.
 
-To remove the plugin: Panel → Плагины → «Курсы rate.am» → удалить. Or log in and call `DELETE /api/plugins/rate-am`.
+## When rate.am changes
 
-## When rate.am changes (fixing the parser)
-
-1. Check the symptoms:
-   - `journalctl -u rateam-svc | grep refresh` shows `refresh failed: rsc: …; api: …`, or `via=api` when it should be `rsc`.
-   - The plugin's answers carry «Данные могут быть устаревшими».
-2. Save fresh samples into a new empty directory. They are untrusted data, so read them only with `python3 -I` scripts kept elsewhere.
-   ```sh
-   D=$(mktemp -d); UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
-   curl -s -A "$UA" -H 'RSC: 1' -o $D/banks_ru.rsc https://www.rate.am/ru/armenian-dram-exchange-rates/banks
-   curl -s -A "$UA" -o $D/api.json 'https://www.rate.am/api/rates?organizationType=BANK'
-   python3 -I tools/explore_rsc.py $D/banks_ru.rsc lastUpdated      # rows holding {lastUpdated, rates}
-   python3 -I tools/explore_rsc.py $D/banks_ru.rsc organizationType  # org objects {name, code, ...}
-   ```
-3. Here is what the parser relies on (`svc/rateam_parse.py`). Row ids and the component tree don't matter.
-   - **Org objects.** These are dicts with string `code` plus `name` and `organizationType`.
-   - **Rate maps.** These are dicts keyed by org `code`. Each value, after `$hex[:path]` references are resolved, is a dict with `lastUpdated` (ms or an ISO string) and `rates`.
-   - **`rates`.** This is `{CUR: {CASH|CLEARING|CARD: {buy, sell}}}`, where values are strings or numbers.
-   - **`/api/rates` fallback.** The same `{code: {lastUpdated, rates}}` shape as plain JSON.
-4. Adjust the detection in `parse_rsc` / `_norm_rates` (for example a renamed key, or a new kind added to `KIND_MAP`). Add the new sample as a fixture next to the old ones and write a test for it.
-5. Run the tests and the cross-check (below), then redeploy with `sudo -n sh deploy/install.sh`.
+- **The endpoint breaks.** Symptoms are a status of `rate.am: непонятный ответ` or `rate.am: http …`, or answers carrying the stale note.
+  1. Save a fresh sample into a new empty directory. It is untrusted data, so read it only with `python3 -I` scripts kept elsewhere.
+     ```sh
+     D=$(mktemp -d); curl -s -o $D/api.json 'https://www.rate.am/api/rates?organizationType=BANK'
+     python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); k=next(iter(d)); print(len(d), k, json.dumps(d[k])[:400])' $D/api.json
+     ```
+  2. Adjust `parse_rates` / `to_rate` / `to_epoch` in `main.lua`, and the same logic in `svc/rateam_parse.py`, which serves as the reference. Copy the sample to `tests/fixtures/api_rates_bank.json` and run `python3 -I tools/make_payload_fixture.py` to regenerate `api_expected.json`. Then run the tests below.
+  3. If the JSON endpoint disappears altogether, the RSC payload of the banks page (header `RSC: 1`) still has the same data. `svc/rateam_parse.py:parse_rsc` parses it, but it is too heavy for Lua (130 KB with `$ref` indirection). The deprecated `rateam-svc` can be brought back as a proxy for that case; see below.
+- **Bank list changed** (a new bank, or a renamed one): run `python3 -I tools/gen_bank_names.py --live`. It rewrites the `BANK_NAMES` block in `main.lua` from the live RSC pages in en/ru/hy. Then review the diff, test, bump the version and reinstall. Spoken STT spellings live in `BANK_ALIASES`; add an alias there when the recogniser spells a bank differently.
 
 ## Tests
 
 ```sh
-python3 -I tests/test_parse.py                 # parser on fixtures (+ live with RATEAM_LIVE=1)
-RATEAM_LIVE=1 python3 -I tests/test_parse.py
-python3 -I tests/test_svc.py                   # real sockets: allowlist, token, cache/stale, caps, deadlines
-python3 -I tools/make_payload_fixture.py       # regenerate tests/fixtures/svc_payload.json after parser changes
-lua5.4 tests/lua/run_tests.lua .               # plugin in a sandbox env (needs lua5.4 + lua-dkjson)
-sh tools/mutants.sh                            # every line must say KILLED
-python3 -I tools/crosscheck.py                 # independent numbers from rate.am /api/rates
+lua5.4 tests/lua/run_tests.lua .              # plugin in a sandbox env, fake clock/store/fetch (needs lua5.4 + lua-dkjson)
+lua5.4 tests/lua/run_tests.lua . live         # plugin against live www.rate.am (via curl), prints answers + CPU
+python3 -I tests/test_parse.py                # reference parser on fixtures (+ live with RATEAM_LIVE=1)
+python3 -I tests/test_svc.py                  # deprecated service (real sockets)
+python3 -I tools/make_payload_fixture.py      # regenerate the reference payloads after parser changes
+sh tools/mutants.sh                           # every line must say KILLED
+python3 -I tools/crosscheck.py                # independent best/avg straight from rate.am, to compare with spoken answers
 ```
+
+## Files
+
+| Path | What |
+|---|---|
+| `plugin/rate-am/{plugin.json,main.lua}` | the plugin (fetch, parse, outliers, summary, speech, cache) |
+| `tools/gen_bank_names.py` | generates the `BANK_NAMES` table in `main.lua` from rate.am RSC pages (fixtures or `--live`) |
+| `tools/build_zip.py`, `tools/speaker_install.py` | packaging and installing on the speaker |
+| `tools/crosscheck.py`, `tools/mutants.sh`, `tools/make_payload_fixture.py` | verification |
+| `tools/explore_rsc.py`, `tools/ctxgrep.py` | helpers for inspecting rate.am pages |
+| `tests/` | Lua harness, Python tests, fixtures (`api_rates_bank.json`, `api_expected.json`, RSC/HTML pages) |
+| `svc/`, `deploy/` | **deprecated** rateam-svc (see below) |
+
+## Deprecated: rateam-svc (1.0.x architecture)
+
+Up to plugin 1.0.1, a stdlib-Python service on rates-host (`192.0.2.10:8897`, systemd `rateam-svc`) parsed rate.am and served the speaker a compact JSON. It had a Bearer token, an IP allowlist and a stale cache.
+
+It was retired on 2026-12-23 after 1.1.0 was verified live. The unit was stopped, disabled and removed, `/etc/rateam-svc/token` was shredded, and `/opt/rateam-svc` was deleted. Nothing listens on 8897.
+
+The code stays in `svc/` and `deploy/` for two reasons: `svc/rateam_parse.py` is the reference implementation the Lua port is tested against, and the RSC parser is the fallback if `/api/rates` disappears. To revive the service, run `sudo -n sh deploy/install.sh` (it creates a new token), then point a plugin at it.

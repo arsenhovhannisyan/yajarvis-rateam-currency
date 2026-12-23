@@ -1,4 +1,7 @@
-"""Build tests/fixtures/svc_payload.json (what rateam-svc would serve) from the saved RSC fixtures.
+"""Build the Python reference payloads the Lua port is checked against.
+
+tests/fixtures/svc_payload.json   what rateam-svc served (RSC fixture)          [deprecated svc]
+tests/fixtures/api_expected.json  what the 1.1 plugin must compute from tests/fixtures/api_rates_bank.json
 
 python3 -I tools/make_payload_fixture.py
 """
@@ -26,6 +29,13 @@ payload.update({"source": "rate.am", "via": "rsc", "fetched_at": NOW - 60, "age_
                 "last_error": None, "warnings": 4})
 with open(os.path.join(FIX, "svc_payload.json"), "w", encoding="utf-8") as f:
     json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+with open(os.path.join(FIX, "api_rates_bank.json"), encoding="utf-8") as f:
+    api = rp.parse_api_json(f.read())
+rp.drop_outliers(api["banks"])
+expected = rp.build_payload(api["banks"], {"ru": ru["names"], "en": en["names"], "hy": hy["names"]}, NOW)
+with open(os.path.join(FIX, "api_expected.json"), "w", encoding="utf-8") as f:
+    json.dump(expected, f, ensure_ascii=False, separators=(",", ":"))
+payload = expected
 for cur in ("USD", "EUR", "RUB"):
     for kind in ("cash", "noncash"):
         print(cur, kind, json.dumps(payload["summary"][cur][kind], ensure_ascii=False))
