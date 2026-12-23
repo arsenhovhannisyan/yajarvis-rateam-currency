@@ -302,13 +302,15 @@ def parse_api_json(text: str) -> dict:
     return {"banks": banks, "names": {}, "warnings": warnings}
 
 
-def drop_outliers(banks: dict, factor: float = 1.3, min_samples: int = 4) -> list:
+def drop_outliers(banks: dict, factor: float = 2.0, min_samples: int = 4) -> list:
     """Remove rate pairs that are clearly not AMD prices (in place).
 
     rate.am occasionally lists card rates quoted in another currency (e.g.
     Converse Bank card USD 78.62/85.14 = RUB per USD).  Per currency we take the
     median of every buy/sell value across banks and kinds; a bank/kind pair with
     a value outside [median/factor, median*factor] is dropped.  Returns warnings.
+    The band is deliberately wide: real spreads are large (Byblos RUB cash buy 3.11 vs
+    median ~4.3 on 2026-12-23) while foreign-quoted rates are off by >= x4.
     """
     warnings = []
     by_cur: dict = {}

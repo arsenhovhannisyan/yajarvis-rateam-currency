@@ -71,6 +71,11 @@ class FixtureTests(unittest.TestCase):
         self.assertNotIn("card", banks["konvers-bank"]["rates"]["USD"])
         self.assertIn("cash", banks["konvers-bank"]["rates"]["USD"])  # rest of bank kept
         self.assertIn("card", banks["acba-bank"]["rates"]["USD"])     # sane card kept
+        self.assertNotIn("card", banks["konvers-bank"]["rates"]["CNY"])  # card CNY 0.12 dropped, cash kept
+        # a genuine wide spread is NOT an outlier (regression: x1.3 band dropped it)
+        self.assertEqual(banks["biblos-bank-armenia"]["rates"]["RUB"]["cash"], {"buy": 3.11, "sell": 4.61})
+        self.assertEqual(sorted(w), ["konvers-bank/CNY/card: outlier dropped", "konvers-bank/EUR/card: outlier dropped",
+                                     "konvers-bank/USD/card: outlier dropped"])
         p = rp.build_payload(banks, {}, NOW)
         self.assertGreater(p["summary"]["USD"]["card"]["best_sell"]["rate"], 300)
 
