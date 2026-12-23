@@ -250,11 +250,11 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def verify_request(self, request, client_address) -> bool:
         if client_address[0] in self.allow:
             return True
+        log(f"deny ip={client_address[0]}")  # before the reply, so the log line exists when the client sees 403
         try:
             request.sendall(FORBIDDEN)
         except OSError:
             pass
-        log(f"deny ip={client_address[0]}")
         return False
 
     def process_request(self, request, client_address):
