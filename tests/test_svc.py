@@ -145,6 +145,29 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(all(r and len(r["banks"]) == 17 for r in results))
         self.assertEqual(len(up.calls), 1)
 
+    def test_slow_upstream_does_not_block_when_stale_data_exists(self):
+        up, clk = FakeUpstream(), Clock()
+        c = make_cache(up, clk, wait_s=0.2)
+        c.get()
+        clk.t += 601
+        up.delay = 1.0  # rate.am slow: refresh takes 1 s
+        t = time.monotonic()
+        p = c.get()
+        self.assertLess(time.monotonic() - t, 0.6)  # answered from old data after wait_s
+        self.assertTrue(p["stale"])
+        self.assertEqual(len(p["banks"]), 17)
+        time.sleep(1.2)  # background refresh finishes
+        p = c.get()
+        self.assertFalse(p["stale"])
+        self.assertEqual(len(up.rate_calls()), 2)  # exactly one extra refresh
+
+    def test_first_request_waits_for_data(self):
+        up = FakeUpstream()
+        up.delay = 0.5
+        p = make_cache(up, wait_s=0.1).get()  # no data yet -> waits for the fetch, not wait_s
+        self.assertIsNotNone(p)
+        self.assertFalse(p["stale"])
+
     def test_names_refresh_failure_retries_after_ttl_not_a_day(self):
         up, clk = FakeUpstream(), Clock()
         c = make_cache(up, clk)
@@ -243,10 +266,22 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(st, 503)
         self.assertEqual(r.getheader("Retry-After"), "30")
 
-    def test_response_never_contains_token(self):
-        for tok in (TOKEN, "bad"):
-            st, body, r = self.h.request(token=tok)
-            self.assertNotIn(TOKEN, json.dumps(body) + str(r.getheaders()))
+    def test_response_and_logs_never_contain_token(self):
+        import io
+        buf, old = io.StringIO(), sys.stderr
+        sys.stderr = buf
+        try:
+            for tok in (TOKEN, "bad"):
+                st, body, r = self.h.request(token=tok)
+                self.assertNotIn(TOKEN, json.dumps(body) + str(r.getheaders()))
+            self.h.request(token=TOKEN, source="127.0.0.2")
+        finally:
+            sys.stderr = old
+        logs = buf.getvalue()
+        self.assertIn('"GET /rates HTTP/1.1" 200', logs)  # control: we did capture the request log
+        self.assertIn("deny ip=127.0.0.2", logs)
+        self.assertNotIn(TOKEN, logs)
+        self.assertNotIn("Bearer", logs)
 
 
 class CapTests(unittest.TestCase):

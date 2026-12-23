@@ -88,7 +88,9 @@ class RateCache:
     """Single-flight, TTL cache with stale-on-error.
 
     * fresh data (age < ttl) is served directly;
-    * otherwise one caller refreshes (others wait for it, bounded);
+    * otherwise exactly one background refresh starts (single-flight); callers
+      wait for it at most ``wait_s`` when old data exists (then get the old data
+      marked ``stale``), or up to the full fetch budget when there is no data;
     * on failure the last good payload is served with ``stale: true`` and
       upstream is not retried for ``retry_s`` (so voice requests stay fast
       while rate.am is down).
@@ -96,8 +98,8 @@ class RateCache:
 
     def __init__(self, fetch=http_get, ttl: int = 600, retry_s: int = 60,
                  names_ttl: int = 86400, deadline_s: float = 8.0, clock=time.time,
-                 lang: str = "ru", background_names: bool = True):
-        self.fetch, self.ttl, self.retry_s = fetch, ttl, retry_s
+                 lang: str = "ru", background_names: bool = True, wait_s: float = 3.0):
+        self.fetch, self.ttl, self.retry_s, self.wait_s = fetch, ttl, retry_s, wait_s
         self.names_ttl, self.deadline_s, self.clock, self.lang = names_ttl, deadline_s, clock, lang
         self.background_names = background_names
         self._lock = threading.Lock()
@@ -187,25 +189,31 @@ class RateCache:
             work()
 
     # -- read
+    def _run_refresh(self, ev: threading.Event) -> None:
+        try:
+            self._refresh()
+        finally:
+            with self._lock:
+                self._inflight = None
+            ev.set()
+
     def get(self) -> dict | None:
         now = self.clock()
-        leader, ev = False, None
+        ev = None
         with self._lock:
             fresh = self.banks is not None and self.fetched_at is not None and now - self.fetched_at < self.ttl
             backoff = self.last_error is not None and now - self.last_attempt < self.retry_s
+            have_data = self.banks is not None
             if not fresh and not backoff:
                 if self._inflight is None:
-                    self._inflight, leader = threading.Event(), True
+                    self._inflight = threading.Event()
+                    threading.Thread(target=self._run_refresh, args=(self._inflight,),
+                                     name="refresh", daemon=True).start()
                 ev = self._inflight
-        if leader:
-            try:
-                self._refresh()
-            finally:
-                with self._lock:
-                    self._inflight = None
-                ev.set()
-        elif ev is not None:
-            ev.wait(timeout=2 * self.deadline_s + 1)
+        if ev is not None:
+            # bounded wait: the voice client gives up after 8 s, so never hold it longer than wait_s
+            # when stale data can be served; without data wait for the whole fetch budget (RSC + API)
+            ev.wait(timeout=self.wait_s if have_data else 2 * self.deadline_s + 1)
         return self.snapshot()
 
     def snapshot(self) -> dict | None:

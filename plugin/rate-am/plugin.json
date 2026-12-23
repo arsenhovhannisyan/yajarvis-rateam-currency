@@ -1,7 +1,7 @@
 {
   "id": "rate-am",
   "name": "Курсы rate.am",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Курсы валют в банках Армении с rate.am: «курс доллара», «где выгоднее купить евро», «курс доллара в Ардшинбанке». Данные через rateam-svc в домашней сети.",
   "author": "arsen",
   "homepage": "https://www.rate.am/en/armenian-dram-exchange-rates/banks",

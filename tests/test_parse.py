@@ -142,10 +142,15 @@ class RobustnessTests(unittest.TestCase):
         self.assertNotIn("bank-c", r["names"])
 
     def test_text_rows_with_newlines_and_multibyte(self):
-        txt = "строка\nс переводом 1:{\"x\":1}"  # contains a fake row after a newline
+        # text content (e.g. an article) that contains a newline and a well-formed fake rate row
+        fake = '77:{"bank-x":{"lastUpdated":1798044310000,"rates":{"USD":{"CASH":{"buy":"999","sell":"999"}}}}}'
+        txt = "строка\n" + fake + "\nконец"
         t = f'f:T{len(txt.encode()):x},{txt}'
         r = rp.parse_rsc(t + flight(*self.base_rows()))
         self.assertEqual(sorted(r["banks"]), ["bank-a", "bank-b", "bank-c"])
+        # control: the same fake row outside a T row IS parsed
+        r2 = rp.parse_rsc(flight(fake, *self.base_rows()))
+        self.assertIn("bank-x", r2["banks"])
 
     def test_ref_cycles_and_garbage_terminate(self):
         rows = self.base_rows() + ['e:"$e"', 'zz:{"oops"', 'not a row', '10:{"k":"$10"}', '11:{"bank-x":"$11"}']

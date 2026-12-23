@@ -215,7 +215,8 @@ local MSG = {
     auth = "Сервис курсов отклонил токен. Проверьте токен в настройках плагина.",
     nodata = "Сервис курсов ещё не получил данные с rate.am. Попробуйте через минуту.",
     bad = "Сервис курсов вернул непонятный ответ.",
-    none = "На rate.am нет курса %s%s.",
+    none = "На rate.am нет курса %s.",
+    forbidden = "Сервис курсов не принимает запросы с этой колонки (HTTP 403).",
     stale = " Данные могут быть устаревшими: обновлены %d мин. назад.",
     no_bank = "Не нашёл такой банк на rate.am.",
     bank_none = "У банка %s нет курса %s на rate.am.",
@@ -228,7 +229,8 @@ local MSG = {
     auth = "The rates service rejected the token. Check the plugin settings.",
     nodata = "The rates service has no data from rate.am yet. Try again in a minute.",
     bad = "The rates service returned an unexpected answer.",
-    none = "rate.am has no %s rate%s.",
+    none = "rate.am has no %s rate.",
+    forbidden = "The rates service does not accept requests from this speaker (HTTP 403).",
     stale = " The data may be outdated: updated %d minutes ago.",
     no_bank = "I could not find that bank on rate.am.",
     bank_none = "%s has no %s rate on rate.am.",
@@ -241,7 +243,8 @@ local MSG = {
     auth = "Ծառայությունը մերժեց թոքենը։",
     nodata = "Ծառայությունը դեռ տվյալներ չունի։",
     bad = "Ծառայությունը անհասկանալի պատասխան տվեց։",
-    none = "rate.am-ում %s-ի փոխարժեք չկա%s։",
+    none = "rate.am-ում %s-ի փոխարժեք չկա։",
+    forbidden = "Ծառայությունը չի ընդունում այս բարձրախոսի հարցումները (HTTP 403)։",
     stale = " Տվյալները կարող են հնացած լինել՝ թարմացվել են %d րոպե առաջ։",
     no_bank = "Այդ բանկը rate.am-ում չգտա։",
     bank_none = "%s-ում %s-ի փոխարժեք չկա։",
@@ -268,7 +271,8 @@ local function load_rates(cur, lang)
     jarvis.log("rate-am: fetch failed: " .. tostring(res):sub(1, 200))
     return nil, m.net
   end
-  if res.status == 401 or res.status == 403 then set_status("rateam-svc: доступ запрещён (" .. tostring(res.status) .. ")"); return nil, m.auth end
+  if res.status == 401 then set_status("rateam-svc: неверный токен (401)"); return nil, m.auth end
+  if res.status == 403 then set_status("rateam-svc: колонке доступ запрещён (403)"); return nil, m.forbidden end
   if res.status == 503 then set_status("rateam-svc: нет данных"); return nil, m.nodata end
   if not res.ok then set_status("rateam-svc: HTTP " .. tostring(res.status)); return nil, m.net end
   local okj, data = pcall(jarvis.json.decode, res.body or "")
@@ -356,7 +360,6 @@ local function summary_answer(data, cur, kind, goal, lang)
   s = type(s) == "table" and s[kind] or nil
   local kt = KIND_TEXT[lang][kind]
   if type(s) ~= "table" then
-    local alt = ""
     local all = data.summary[cur]
     if type(all) == "table" then
       for _, k in ipairs({ "cash", "noncash", "card" }) do
@@ -365,7 +368,7 @@ local function summary_answer(data, cur, kind, goal, lang)
         end
       end
     end
-    return string.format(MSG[lang].none, cur_word(cur, lang, 2), alt)
+    return string.format(MSG[lang].none, cur_word(cur, lang, 2))
   end
   local bb, bs = type(s.best_buy) == "table" and s.best_buy or {}, type(s.best_sell) == "table" and s.best_sell or {}
   local buy, sell = num(bb.rate), num(bs.rate)
@@ -414,14 +417,14 @@ local function summary_answer(data, cur, kind, goal, lang)
       out = table.concat(parts, " ")
     end
   end
-  return out .. stale_note(data, lang)
+  return out
 end
 
 local function bank_answer(data, b, cur, kind, lang)
   local name = bank_name(b, lang)
   local kinds = type(b.rates) == "table" and b.rates[cur] or nil
   if type(kinds) ~= "table" then
-    return string.format(MSG[lang].bank_none, name, cur_word(cur, lang, 2)) .. stale_note(data, lang)
+    return string.format(MSG[lang].bank_none, name, cur_word(cur, lang, 2))
   end
   local use = kind
   if type(kinds[use]) ~= "table" then
@@ -431,7 +434,7 @@ local function bank_answer(data, b, cur, kind, lang)
     end
   end
   if not use then
-    return string.format(MSG[lang].bank_none, name, cur_word(cur, lang, 2)) .. stale_note(data, lang)
+    return string.format(MSG[lang].bank_none, name, cur_word(cur, lang, 2))
   end
   local p = kinds[use]
   local buy, sell = num(p.buy), num(p.sell)
@@ -451,7 +454,7 @@ local function bank_answer(data, b, cur, kind, lang)
     out = string.format("%s, %s, %s: %s.", name, cur_word(cur, lang), kt, table.concat(parts, ", "))
   end
   if b.old == true then out = out .. MSG[lang].old end
-  return out .. stale_note(data, lang)
+  return out
 end
 
 -- query = { currencies = {...}, kind = "cash", goal = "rate"|"buy"|"sell", bank_text = str|nil, lang = "ru" }
@@ -474,12 +477,7 @@ local function answer(q)
       out[#out + 1] = summary_answer(data, cur, q.kind, q.goal, lang)
     end
   end
-  -- stale note once at the end only
-  local note = stale_note(data, lang)
-  if note ~= "" and #out > 1 then
-    for i = 1, #out - 1 do out[i] = out[i]:sub(1, #out[i] - #note) end
-  end
-  return table.concat(out, " ")
+  return table.concat(out, " ") .. stale_note(data, lang) -- stale note once, at the end
 end
 
 ---------------------------------------------------------------------------- command grammar

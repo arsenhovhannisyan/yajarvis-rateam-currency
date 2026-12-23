@@ -85,6 +85,7 @@ local function new_plugin(opts)
       local b = opts.backend or "ok"
       if b == "neterr" then error("connection refused (os error 111)") end
       if b == "401" then return { status = 401, ok = false, body = '{"error":"unauthorized"}' } end
+      if b == "403" then return { status = 403, ok = false, body = "" } end
       if b == "503" then return { status = 503, ok = false, body = '{"error":"no data yet"}' } end
       if b == "garbage" then return { status = 200, ok = true, body = "<html>" } end
       if b == "custom" then return { status = 200, ok = true, body = opts.body } end
@@ -207,6 +208,12 @@ test("fetch request: allowlisted host, bearer token, currency filter, timeout", 
   eq(c.opts.method, "GET")
 end)
 
+test("stale note also on bank-has-no-rate answers", function()
+  local p = new_plugin({ backend = "stale" })
+  eq(p.command("курс доллара в меллат банке"),
+    "У банка Меллат Банк нет курса доллара на rate.am. Данные могут быть устаревшими: обновлены 25 мин. назад.")
+end)
+
 test("stale data is announced", function()
   local p = new_plugin({ backend = "stale" })
   eq(p.command("курс доллара в ардшинбанке"),
@@ -222,7 +229,8 @@ test("stale note only once for two currencies", function()
 end)
 
 local ERRORS = {
-  { "401", "Сервис курсов отклонил токен. Проверьте токен в настройках плагина.", "rateam-svc: доступ запрещён (401)" },
+  { "401", "Сервис курсов отклонил токен. Проверьте токен в настройках плагина.", "rateam-svc: неверный токен (401)" },
+  { "403", "Сервис курсов не принимает запросы с этой колонки (HTTP 403).", "rateam-svc: колонке доступ запрещён (403)" },
   { "503", "Сервис курсов ещё не получил данные с rate.am. Попробуйте через минуту.", "rateam-svc: нет данных" },
   { "neterr", "Сервис курсов rate.am сейчас недоступен.", "Нет связи с rateam-svc" },
   { "garbage", "Сервис курсов вернул непонятный ответ.", "rateam-svc: непонятный ответ" },
