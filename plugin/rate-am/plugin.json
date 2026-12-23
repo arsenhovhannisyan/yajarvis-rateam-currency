@@ -1,0 +1,46 @@
+{
+  "id": "rate-am",
+  "name": "Курсы rate.am",
+  "version": "1.0.0",
+  "description": "Курсы валют в банках Армении с rate.am: «курс доллара», «где выгоднее купить евро», «курс доллара в Ардшинбанке». Данные через rateam-svc в домашней сети.",
+  "author": "arsen",
+  "homepage": "https://www.rate.am/en/armenian-dram-exchange-rates/banks",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "info",
+  "icon": "bolt",
+  "provides": ["tools", "commands"],
+  "permissions": ["tools", "commands", "network"],
+  "network_allow": ["192.0.2.10"],
+  "min_core": "0.11.0",
+  "reboot_on_update": false,
+  "settings": [
+    {
+      "key": "svc_url",
+      "label": "Адрес rateam-svc",
+      "type": "text",
+      "default": "http://192.0.2.10:8897",
+      "hint": "Сервис на rates-host, который забирает курсы с rate.am. Разрешён только хост 192.0.2.10.",
+      "required": true
+    },
+    {
+      "key": "token",
+      "label": "Токен rateam-svc",
+      "type": "password",
+      "hint": "Содержимое /etc/rateam-svc/token на rates-host",
+      "default": "",
+      "required": true
+    },
+    {
+      "key": "default_kind",
+      "label": "Курс по умолчанию",
+      "type": "select",
+      "options": ["наличные", "безналичный", "по карте"],
+      "default": "наличные"
+    }
+  ],
+  "actions": [
+    { "id": "check", "label": "Проверить курс доллара" }
+  ]
+}

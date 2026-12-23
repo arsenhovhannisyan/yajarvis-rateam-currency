@@ -1,0 +1,41 @@
+[Unit]
+Description=rate.am bank exchange rates for YaJarvis (192.0.2.10:8897 + 127.0.0.1:8897)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Unprivileged throw-away uid; the token reaches it only via $CREDENTIALS_DIRECTORY/token.
+DynamicUser=yes
+LoadCredential=token:/etc/rateam-svc/token
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -I /opt/rateam-svc/rateam_svc.py --port 8897 --allow 192.0.2.21,127.0.0.1
+Restart=always
+RestartSec=5
+TimeoutStopSec=5
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
