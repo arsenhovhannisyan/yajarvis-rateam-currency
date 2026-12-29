@@ -1,0 +1,51 @@
+name: Release
+
+# Push a tag like v1.1.0 to run the tests, build the plugin zip and publish a GitHub Release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Test, build and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lua 5.4 + dkjson
+        run: sudo apt-get update && sudo apt-get install -y lua5.4 lua-dkjson
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run tests (gate the release)
+        run: |
+          lua5.4 tests/lua/run_tests.lua .
+          python -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Verify tag matches plugin.json version
+        run: |
+          ver=$(python3 -c "import json;print(json.load(open('plugin/rate-am/plugin.json'))['version'])")
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$ver" != "$tag" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match plugin.json version $ver"
+            exit 1
+          fi
+
+      - name: Build plugin zip
+        run: |
+          python3 -I tools/build_zip.py
+          cp dist/rate-am.zip "rate-am-${GITHUB_REF_NAME}.zip"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME"
+          "rate-am-${GITHUB_REF_NAME}.zip"
+          --title "rate-am $GITHUB_REF_NAME"
+          --generate-notes

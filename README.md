@@ -118,3 +118,15 @@ Up to plugin 1.0.1, a stdlib-Python service on rates-host (`192.0.2.10:8897`, sy
 It was retired on 2026-12-23 after 1.1.0 was verified live. The unit was stopped, disabled and removed, `/etc/rateam-svc/token` was shredded, and `/opt/rateam-svc` was deleted. Nothing listens on 8897.
 
 The code stays in `svc/` and `deploy/` for two reasons: `svc/rateam_parse.py` is the reference implementation the Lua port is tested against, and the RSC parser is the fallback if `/api/rates` disappears. To revive the service, run `sudo -n sh deploy/install.sh` (it creates a new token), then point a plugin at it.
+
+## CI / Releases
+
+GitHub Actions:
+
+- **CI** (`.github/workflows/ci.yml`) — on every push/PR to `main`: runs the Lua plugin harness (`lua5.4 tests/lua/run_tests.lua .`), the Python parser/service tests (`python -m unittest discover -s tests`), and builds `dist/rate-am.zip` (uploaded as a build artifact).
+- **Release** (`.github/workflows/release.yml`) — push a tag `vX.Y.Z` (must match `plugin.json` `version`). It re-runs the tests, builds the zip and publishes a GitHub Release with `rate-am-vX.Y.Z.zip` attached and auto-generated notes.
+
+```bash
+# cut a release once plugin.json version is bumped to e.g. 1.1.0
+git tag v1.1.0 && git push origin v1.1.0
+```
